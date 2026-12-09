@@ -1,4 +1,4 @@
-"""ModelNet download and preprocessing: meshes (.off) -> fixed-size point clouds cached as .npz."""
+"""ModelNet: meshes (.off) -> fixed-size point clouds cached as .npz, and a PyTorch Dataset."""
 
 import argparse
 from pathlib import Path
@@ -6,9 +6,12 @@ import urllib.request
 import zipfile
 
 import numpy as np
+import torch
+from torch.utils.data import Dataset
 from tqdm import tqdm
 
 from pointnet.config import INTERIM_DATA_DIR, PROCESSED_DATA_DIR, RAW_DATA_DIR
+from pointnet.features import augment
 
 MODELNET_URLS = {
     "ModelNet10": "https://3dvision.princeton.edu/projects/2014/3DShapeNets/ModelNet10.zip",
@@ -123,6 +126,30 @@ def export_examples(name: str = "ModelNet10", num_points: int = 1024) -> None:
         stem = Path(str(data["files"][i])).stem  # e.g. chair_0890, same name as the raw .off
         np.save(out_dir / f"{stem}.npy", data["points"][i])
         print(f"{out_dir / stem}.npy  <->  {RAW_DATA_DIR / str(data['files'][i])}")
+
+
+class ModelNetDataset(Dataset):
+    """PyTorch view of a cached split: item i is (points (N, 3) float32, label () int64)."""
+
+    def __init__(self, path: Path, augment: bool = False):
+        """Load a .npz cache fully in memory; `augment` turns on train-time augmentation."""
+        data = np.load(path)
+        self.points = torch.from_numpy(data["points"])  # (M, N, 3)
+        self.labels = torch.from_numpy(data["labels"])  # (M,)
+        self.class_names = data["class_names"].tolist()
+        self.files = data["files"].tolist()
+        self.augment = augment
+
+    def __len__(self) -> int:
+        """Number of objects M in the split."""
+        return len(self.labels)
+
+    def __getitem__(self, i: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return cloud i (N, 3), freshly augmented if enabled, and its label ()."""
+        points = self.points[i]
+        if self.augment:
+            points = augment(points)
+        return points, self.labels[i]
 
 
 if __name__ == "__main__":
