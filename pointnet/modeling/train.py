@@ -4,6 +4,7 @@ Usage: python -m pointnet.modeling.train --dataset ModelNet10 --epochs 100
 """
 
 import argparse
+from collections.abc import Callable
 import csv
 from dataclasses import asdict, dataclass
 import json
@@ -11,6 +12,14 @@ from pathlib import Path
 import time
 
 import numpy as np
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
@@ -58,9 +67,16 @@ def make_loaders(cfg: TrainConfig) -> tuple[DataLoader, DataLoader, DataLoader, 
 
 
 def train_one_epoch(
-    model: PointNetCls, loader: DataLoader, optimizer: torch.optim.Optimizer, reg_weight: float
+    model: PointNetCls,
+    loader: DataLoader,
+    optimizer: torch.optim.Optimizer,
+    reg_weight: float,
+    on_batch: Callable[[float], None] | None = None,
 ) -> dict[str, float]:
-    """One pass over (B, N, 3) training batches; return mean loss and accuracy."""
+    """One pass over (B, N, 3) training batches; return mean loss and accuracy.
+
+    `on_batch(loss)` is called after every optimizer step (used for the progress bar).
+    """
     model.train()  # BatchNorm uses batch stats, dropout is on
     device = next(model.parameters()).device
     total_loss, correct, seen = 0.0, 0, 0
@@ -74,6 +90,8 @@ def train_one_epoch(
         total_loss += loss.item() * len(labels)
         correct += (logits.argmax(dim=1) == labels).sum().item()
         seen += len(labels)
+        if on_batch is not None:
+            on_batch(loss.item())
     return {"loss": total_loss / seen, "acc": correct / seen}
 
 
@@ -144,36 +162,59 @@ def train(cfg: TrainConfig) -> Path:
     with open(run_dir / "metrics.csv", "w", newline="") as f:
         csv.writer(f).writerow(fields)
     best_val_acc = -1.0
-    for epoch in range(1, cfg.epochs + 1):
-        start = time.time()
-        lr = optimizer.param_groups[0]["lr"]
-        tr = train_one_epoch(model, train_loader, optimizer, cfg.reg_weight)
-        va = evaluate(model, val_loader, num_classes)
-        scheduler.step()
-        row = [
-            epoch,
-            lr,
-            tr["loss"],
-            tr["acc"],
-            va["loss"],
-            va["acc"],
-            va["mean_class_acc"],
-            time.time() - start,
-        ]
-        with open(run_dir / "metrics.csv", "a", newline="") as f:
-            csv.writer(f).writerow(row)
-        val_metrics = {f"val_{k}": v for k, v in va.items()}
-        save_checkpoint(last_path, model, cfg, class_names, epoch, val_metrics)
-        is_best = va["acc"] > best_val_acc
-        if is_best:
-            best_val_acc = va["acc"]
-            save_checkpoint(best_path, model, cfg, class_names, epoch, val_metrics)
-        print(
-            f"epoch {epoch:3d}/{cfg.epochs} lr={lr:.1e} train loss={tr['loss']:.3f} "
-            f"acc={tr['acc']:.3f} | val loss={va['loss']:.3f} acc={va['acc']:.3f} "
-            f"mca={va['mean_class_acc']:.3f} | {time.time() - start:.0f}s{' *best' if is_best else ''}",
-            flush=True,
-        )
+    progress = Progress(
+        TextColumn("{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TextColumn("{task.fields[info]}"),
+        TimeElapsedColumn(),
+        TextColumn("eta"),
+        TimeRemainingColumn(),
+    )
+    with progress:
+        run_task = progress.add_task("run      ", total=cfg.epochs, info="")
+        for epoch in range(1, cfg.epochs + 1):
+            start = time.time()
+            lr = optimizer.param_groups[0]["lr"]
+            batch_task = progress.add_task(f"epoch {epoch:3d}", total=len(train_loader), info="")
+
+            def show_loss(loss: float, task: int = batch_task) -> None:
+                """Advance the epoch bar by one batch and display the current loss."""
+                progress.update(task, advance=1, info=f"loss={loss:.3f}")
+
+            tr = train_one_epoch(model, train_loader, optimizer, cfg.reg_weight, show_loss)
+            va = evaluate(model, val_loader, num_classes)
+            scheduler.step()
+            seconds = time.time() - start
+            row = [
+                epoch,
+                lr,
+                tr["loss"],
+                tr["acc"],
+                va["loss"],
+                va["acc"],
+                va["mean_class_acc"],
+                seconds,
+            ]
+            with open(run_dir / "metrics.csv", "a", newline="") as f:
+                csv.writer(f).writerow(row)
+
+            val_metrics = {f"val_{k}": v for k, v in va.items()}
+            save_checkpoint(last_path, model, cfg, class_names, epoch, val_metrics)
+            is_best = va["acc"] > best_val_acc
+            if is_best:
+                best_val_acc = va["acc"]
+                save_checkpoint(best_path, model, cfg, class_names, epoch, val_metrics)
+
+            # Printed above the bars: every epoch leaves one summary line in the terminal.
+            progress.remove_task(batch_task)
+            progress.console.print(
+                f"epoch {epoch:3d}/{cfg.epochs} lr={lr:.1e} train loss={tr['loss']:.3f} "
+                f"acc={tr['acc']:.3f} | val loss={va['loss']:.3f} acc={va['acc']:.3f} "
+                f"mca={va['mean_class_acc']:.3f} | {seconds:.0f}s"
+                + (" [bold green]*best[/]" if is_best else "")
+            )
+            progress.update(run_task, advance=1, info=f"best val acc={best_val_acc:.3f}")
 
     # The test set is used only now, once, on the two checkpoints chosen without it.
     results = {}

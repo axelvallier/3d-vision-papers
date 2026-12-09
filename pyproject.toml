@@ -25,6 +25,7 @@ dependencies = [
     "pip",
     "pytest",
     "python-dotenv",
+    "rich>=15.0.0",
     "ruff",
     "scikit-learn",
     # torch 2.15 crashes on MPS under macOS 14 (nn.Linear). Remove the cap once on macOS 15+.
