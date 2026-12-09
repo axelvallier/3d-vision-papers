@@ -128,16 +128,31 @@ def export_examples(name: str = "ModelNet10", num_points: int = 1024) -> None:
         print(f"{out_dir / stem}.npy  <->  {RAW_DATA_DIR / str(data['files'][i])}")
 
 
+def stratified_split(
+    labels: np.ndarray, val_fraction: float, seed: int = 0
+) -> tuple[np.ndarray, np.ndarray]:
+    """Split object indices per class into (train_idx, val_idx), from labels (M,)."""
+    rng = np.random.default_rng(seed)
+    train_idx, val_idx = [], []
+    for label in np.unique(labels):
+        idx = rng.permutation(np.flatnonzero(labels == label))
+        n_val = round(val_fraction * len(idx))  # same fraction in every class
+        val_idx.append(idx[:n_val])
+        train_idx.append(idx[n_val:])
+    return np.sort(np.concatenate(train_idx)), np.sort(np.concatenate(val_idx))
+
+
 class ModelNetDataset(Dataset):
     """PyTorch view of a cached split: item i is (points (N, 3) float32, label () int64)."""
 
-    def __init__(self, path: Path, augment: bool = False):
-        """Load a .npz cache fully in memory; `augment` turns on train-time augmentation."""
+    def __init__(self, path: Path, augment: bool = False, indices: np.ndarray | None = None):
+        """Load a .npz cache in memory, optionally keep only `indices`; `augment` for training."""
         data = np.load(path)
-        self.points = torch.from_numpy(data["points"])  # (M, N, 3)
-        self.labels = torch.from_numpy(data["labels"])  # (M,)
+        keep = np.arange(len(data["labels"])) if indices is None else indices
+        self.points = torch.from_numpy(data["points"][keep])  # (M, N, 3)
+        self.labels = torch.from_numpy(data["labels"][keep])  # (M,)
         self.class_names = data["class_names"].tolist()
-        self.files = data["files"].tolist()
+        self.files = data["files"][keep].tolist()
         self.augment = augment
 
     def __len__(self) -> int:
