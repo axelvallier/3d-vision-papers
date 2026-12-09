@@ -1,13 +1,17 @@
 """Tests for training utilities: val split, metrics, and a deliberate overfit."""
 
+import csv
+
 import numpy as np
+import pytest
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from pointnet.dataset import stratified_split
 from pointnet.modeling.model import PointNetCls
 from pointnet.modeling.predict import evaluate
-from pointnet.modeling.train import train_one_epoch
+from pointnet.modeling import train as train_mod
+from pointnet.modeling.train import TrainConfig, train, train_one_epoch
 
 
 def test_stratified_split_keeps_class_proportions():
@@ -51,3 +55,57 @@ def test_model_can_overfit_one_small_batch():
     assert stats["acc"] == 1.0  # train mode: reached after ~20 steps
     # Eval mode lags (~80 steps): BatchNorm then uses running stats, which catch up slowly.
     assert evaluate(model, loader, num_classes=4)["acc"] == 1.0
+
+
+@pytest.fixture
+def tiny_run(tmp_path, monkeypatch):
+    """Point train() at tmp dirs, the CPU and 8 fake (64, 3) clouds instead of ModelNet."""
+    monkeypatch.setattr(train_mod, "MODELS_DIR", tmp_path / "models")
+    monkeypatch.setattr(train_mod, "REPORTS_DIR", tmp_path / "reports")
+    monkeypatch.setattr(train_mod, "get_device", lambda: torch.device("cpu"))
+    points, labels = torch.randn(8, 64, 3), torch.arange(8) % 2
+
+    def fake_loaders(cfg):
+        """Same contract as make_loaders: shuffled train loader with a seeded generator."""
+        generator = torch.Generator().manual_seed(cfg.seed)
+        data = TensorDataset(points, labels)
+        train_loader = DataLoader(data, batch_size=4, shuffle=True, drop_last=True, generator=generator)
+        return train_loader, DataLoader(data, batch_size=4), DataLoader(data, batch_size=4), ["a", "b"]
+
+    monkeypatch.setattr(train_mod, "make_loaders", fake_loaders)
+    return tmp_path
+
+
+def read_rows(run_dir):
+    """metrics.csv rows as dicts, without the wall-clock column."""
+    with open(run_dir / "metrics.csv") as f:
+        return [{k: v for k, v in row.items() if k != "seconds"} for row in csv.DictReader(f)]
+
+
+def test_resume_matches_an_uninterrupted_run(tiny_run, monkeypatch):
+    """Cut after epoch 2 then --resume: same lr schedule, metrics and weights as one 3-epoch run."""
+    cfg = dict(epochs=3, lr_step=1, lr_gamma=0.5)  # lr halves every epoch: 1e-3, 5e-4, 2.5e-4
+    full_dir = train(TrainConfig(run_name="full", **cfg))
+
+    calls = []
+
+    def crash_on_third_epoch(*args, **kwargs):
+        """Behave like train_one_epoch, but simulate Ctrl+C during epoch 3."""
+        calls.append(1)
+        if len(calls) == 3:
+            raise KeyboardInterrupt
+        return train_one_epoch(*args, **kwargs)
+
+    monkeypatch.setattr(train_mod, "train_one_epoch", crash_on_third_epoch)
+    with pytest.raises(KeyboardInterrupt):
+        train(TrainConfig(run_name="cut", **cfg))
+    monkeypatch.setattr(train_mod, "train_one_epoch", train_one_epoch)
+    cut_dir = train(TrainConfig(), resume=tiny_run / "models" / "cut_last.pt")
+
+    assert read_rows(cut_dir) == read_rows(full_dir)  # epochs 1-3, lr, losses, accuracies
+    assert [float(r["lr"]) for r in read_rows(cut_dir)] == [1e-3, 5e-4, 2.5e-4]
+    full = torch.load(tiny_run / "models" / "full_last.pt", weights_only=False)
+    cut = torch.load(tiny_run / "models" / "cut_last.pt", weights_only=False)
+    assert cut["epoch"] == 3
+    for name, tensor in full["model_state"].items():
+        assert torch.equal(tensor, cut["model_state"][name]), name

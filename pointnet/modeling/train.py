@@ -1,6 +1,7 @@
 """Train PointNet classification on a cached ModelNet split (paper supplementary C).
 
 Usage: python -m pointnet.modeling.train --dataset ModelNet10 --epochs 100
+Resume: python -m pointnet.modeling.train --resume models/<run>_last.pt
 """
 
 import argparse
@@ -102,30 +103,44 @@ def save_checkpoint(
     class_names: list[str],
     epoch: int,
     metrics: dict[str, float],
+    training_state: dict | None = None,
 ) -> None:
-    """Save weights with everything needed to reload and evaluate them later."""
-    torch.save(
-        {
-            "model_state": model.state_dict(),
-            "config": asdict(cfg),
-            "class_names": class_names,
-            "epoch": epoch,
-            "metrics": metrics,
-        },
-        path,
-    )
+    """Save weights with what is needed to evaluate them, plus `training_state` to resume."""
+    ckpt = {
+        "model_state": model.state_dict(),
+        "config": asdict(cfg),
+        "class_names": class_names,
+        "epoch": epoch,
+        "metrics": metrics,
+    }
+    if training_state is not None:
+        ckpt["training_state"] = training_state
+    torch.save(ckpt, path)
+
+
+def keep_csv_rows_up_to(path: Path, last_epoch: int) -> None:
+    """Drop metrics.csv rows after `last_epoch` (written just before an interruption)."""
+    with open(path) as f:
+        rows = list(csv.reader(f))
+    header, body = rows[0], [r for r in rows[1:] if int(r[0]) <= last_epoch]
+    with open(path, "w", newline="") as f:
+        csv.writer(f).writerows([header, *body])
 
 
 def load_model(path: Path, device: torch.device) -> tuple[PointNetCls, dict]:
     """Rebuild a PointNetCls from a checkpoint file; return (model on device, checkpoint dict)."""
-    ckpt = torch.load(path, map_location=device)
+    ckpt = torch.load(path, map_location=device, weights_only=False)
     model = PointNetCls(len(ckpt["class_names"]), ckpt["config"]["dropout"]).to(device)
     model.load_state_dict(ckpt["model_state"])
     return model, ckpt
 
 
-def train(cfg: TrainConfig) -> Path:
-    """Full run: train with val-based checkpoint selection, then test best and last once."""
+def train(cfg: TrainConfig, resume: Path | None = None) -> Path:
+    """Full run (or resumed run): train with val-based selection, then test best and last once."""
+    ckpt = None
+    if resume is not None:
+        ckpt = torch.load(resume, map_location="cpu", weights_only=False)
+        cfg = TrainConfig(**ckpt["config"])  # same run, same settings as the checkpoint
     torch.manual_seed(cfg.seed)
     device = get_device()
     cfg.run_name = cfg.run_name or f"{cfg.dataset.lower()}_{time.strftime('%Y%m%d-%H%M')}"
@@ -149,6 +164,22 @@ def train(cfg: TrainConfig) -> Path:
         f"val={len(val_loader.dataset)} test={len(test_loader.dataset)}"
     )
 
+    start_epoch, best_val_acc = 1, -1.0
+    if ckpt is not None:
+        state = ckpt["training_state"]
+        model.load_state_dict(ckpt["model_state"])
+        optimizer.load_state_dict(state["optimizer"])  # Adam's running averages
+        scheduler.load_state_dict(state["scheduler"])  # knows the current epoch, hence the lr
+        best_val_acc = state["best_val_acc"]
+        torch.set_rng_state(state["rng_cpu"])  # augmentations
+        train_loader.generator.set_state(state["rng_loader"])  # batch order
+        start_epoch = ckpt["epoch"] + 1
+        keep_csv_rows_up_to(run_dir / "metrics.csv", ckpt["epoch"])
+        print(
+            f"resumed after epoch {ckpt['epoch']}: next lr={optimizer.param_groups[0]['lr']:.1e}, "
+            f"best val acc so far={best_val_acc:.3f}"
+        )
+
     fields = [
         "epoch",
         "lr",
@@ -159,9 +190,9 @@ def train(cfg: TrainConfig) -> Path:
         "val_mean_class_acc",
         "seconds",
     ]
-    with open(run_dir / "metrics.csv", "w", newline="") as f:
-        csv.writer(f).writerow(fields)
-    best_val_acc = -1.0
+    if ckpt is None:
+        with open(run_dir / "metrics.csv", "w", newline="") as f:
+            csv.writer(f).writerow(fields)
     progress = Progress(
         TextColumn("{task.description}"),
         BarColumn(),
@@ -172,8 +203,10 @@ def train(cfg: TrainConfig) -> Path:
         TimeRemainingColumn(),
     )
     with progress:
-        run_task = progress.add_task("run      ", total=cfg.epochs, info="")
-        for epoch in range(1, cfg.epochs + 1):
+        run_task = progress.add_task(
+            "run      ", total=cfg.epochs, completed=start_epoch - 1, info=""
+        )
+        for epoch in range(start_epoch, cfg.epochs + 1):
             start = time.time()
             lr = optimizer.param_groups[0]["lr"]
             batch_task = progress.add_task(f"epoch {epoch:3d}", total=len(train_loader), info="")
@@ -200,11 +233,19 @@ def train(cfg: TrainConfig) -> Path:
                 csv.writer(f).writerow(row)
 
             val_metrics = {f"val_{k}": v for k, v in va.items()}
-            save_checkpoint(last_path, model, cfg, class_names, epoch, val_metrics)
             is_best = va["acc"] > best_val_acc
             if is_best:
                 best_val_acc = va["acc"]
                 save_checkpoint(best_path, model, cfg, class_names, epoch, val_metrics)
+            # "last" carries the full training state, so a run can resume from it.
+            training_state = {
+                "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(),
+                "best_val_acc": best_val_acc,
+                "rng_cpu": torch.get_rng_state(),
+                "rng_loader": train_loader.generator.get_state(),
+            }
+            save_checkpoint(last_path, model, cfg, class_names, epoch, val_metrics, training_state)
 
             # Printed above the bars: every epoch leaves one summary line in the terminal.
             progress.remove_task(batch_task)
@@ -231,4 +272,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train PointNet classification.")
     for name, value in asdict(TrainConfig()).items():
         parser.add_argument(f"--{name.replace('_', '-')}", type=type(value), default=value)
-    train(TrainConfig(**vars(parser.parse_args())))
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="path to a *_last.pt checkpoint; its saved settings replace all other options",
+    )
+    args = vars(parser.parse_args())
+    resume = args.pop("resume")
+    train(TrainConfig(**args), resume=resume)
