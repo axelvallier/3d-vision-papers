@@ -220,6 +220,9 @@ def train(cfg: TrainConfig, resume: Path | None = None) -> Path:
         cfg = TrainConfig(**ckpt["config"])  # same run, same settings as the checkpoint
     torch.manual_seed(cfg.seed)
     device = get_device()
+    # Every batch has the same shapes (dense P x N tensor, fixed grid): let cuDNN pick the
+    # fastest convolution algorithm once. Same computation, only faster.
+    torch.backends.cudnn.benchmark = True
     suffix = f"overfit{cfg.overfit}" if cfg.overfit else time.strftime("%Y%m%d-%H%M")
     cfg.run_name = cfg.run_name or f"pointpillars_{cfg.network}_{suffix}"
     run_dir = WORK_DIR / "runs" / cfg.run_name

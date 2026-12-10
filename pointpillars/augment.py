@@ -74,15 +74,25 @@ def boxes_collide(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def points_in_boxes(points: np.ndarray, boxes: np.ndarray) -> np.ndarray:
-    """(M, >=3), (K, 7) -> (M, K) True where point m is inside box k."""
-    offset = points[:, None, :3] - boxes[None, :, :3]  # (M, K, 3)
-    local_xy = rotate_z(offset[..., :2], -boxes[None, :, 6])  # in the box's own frame
-    half = boxes[None, :, 3:6] / 2
-    return (
-        (np.abs(local_xy[..., 0]) <= half[..., 0])
-        & (np.abs(local_xy[..., 1]) <= half[..., 1])
-        & (np.abs(offset[..., 2]) <= half[..., 2])
-    )
+    """(M, >=3), (K, 7) -> (M, K) True where point m is inside box k.
+
+    For speed, the exact test (in the box's own frame) only runs on the points of a square
+    around the box that contains it whatever its rotation (half side = half diagonal).
+    """
+    inside = np.zeros((len(points), len(boxes)), dtype=bool)
+    for k, box in enumerate(boxes):
+        reach = np.hypot(box[3], box[4]) / 2
+        near = np.flatnonzero(
+            (np.abs(points[:, 0] - box[0]) <= reach) & (np.abs(points[:, 1] - box[1]) <= reach)
+        )
+        offset = points[near, :3] - box[:3]
+        local_xy = rotate_z(offset[:, :2], -box[6])  # in the box's own frame
+        inside[near, k] = (
+            (np.abs(local_xy[:, 0]) <= box[3] / 2)
+            & (np.abs(local_xy[:, 1]) <= box[4] / 2)
+            & (np.abs(offset[:, 2]) <= box[5] / 2)
+        )
+    return inside
 
 
 # --- 1. ground-truth sampling -----------------------------------------------------------
