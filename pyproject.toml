@@ -38,13 +38,13 @@ requires-python = ">=3.11"
 
 [tool.ruff]
 line-length = 99
-src = ["pointnet"]
-include = ["pyproject.toml", "pointnet/**/*.py"]
+src = ["pointnet", "pointpillars"]
+include = ["pyproject.toml", "pointnet/**/*.py", "pointpillars/**/*.py"]
 
 [tool.ruff.lint]
 extend-select = ["I"]  # Add import sorting
 
 [tool.ruff.lint.isort]
-known-first-party = ["pointnet"]
+known-first-party = ["pointnet", "pointpillars"]
 force-sort-within-sections = true
 
