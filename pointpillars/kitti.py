@@ -113,3 +113,58 @@ def camera_fov_mask(points: np.ndarray, calib: Calib, image_size: tuple[int, int
         u, v = pixels[:, 0] / depth, pixels[:, 1] / depth
     width, height = image_size
     return (depth > 0) & (u >= 0) & (u < width) & (v >= 0) & (v < height)
+
+
+# KITTI difficulty levels (devkit): min 2D box height (px), max occlusion, max truncation.
+DIFFICULTY_LIMITS = {0: (40, 0, 0.15), 1: (25, 1, 0.30), 2: (25, 2, 0.50)}  # easy, moderate, hard
+
+
+def difficulty(labels: Labels) -> np.ndarray:
+    """(K,) 0 easy, 1 moderate, 2 hard, -1 for objects too small or hidden for any level."""
+    height = labels.bbox[:, 3] - labels.bbox[:, 1]
+    out = np.full(len(height), -1)
+    for level in (2, 1, 0):  # hardest first, so the easiest level that fits wins
+        min_height, max_occlusion, max_truncation = DIFFICULTY_LIMITS[level]
+        fits = (
+            (height >= min_height)
+            & (labels.occluded <= max_occlusion)
+            & (labels.truncated <= max_truncation)
+        )
+        out[fits] = level
+    return out
+
+
+def read_split(root: Path, split: str) -> list[str]:
+    """Frame ids of ImageSets/{split}.txt: the 3712 / 3769 train / val split of [1] (4.1)."""
+    return (root / "ImageSets" / f"{split}.txt").read_text().split()
+
+
+@dataclass
+class Frame:
+    """One KITTI frame, ready for the network: points inside the camera view, labels, calib."""
+
+    frame_id: str
+    points: np.ndarray  # (M, 4)
+    labels: Labels
+    calib: Calib
+
+
+DEFAULT_IMAGE_SIZE = (1242, 375)  # most common KITTI image size, used if image_2 is missing
+
+
+def load_frame(root: Path, frame_id: str) -> Frame:
+    """Read scan, calib and labels of training/{frame_id}, keep the points seen by camera 2."""
+    base = root / "training"
+    calib = read_calib(base / "calib" / f"{frame_id}.txt")
+    points = read_velodyne(base / "velodyne" / f"{frame_id}.bin")
+    image_path = base / "image_2" / f"{frame_id}.png"
+    if image_path.exists():
+        from PIL import Image  # only the header is read: cheap
+
+        with Image.open(image_path) as image:
+            image_size = image.size
+    else:
+        image_size = DEFAULT_IMAGE_SIZE
+    points = points[camera_fov_mask(points, calib, image_size)]
+    labels = read_labels(base / "label_2" / f"{frame_id}.txt", calib)
+    return Frame(frame_id, points, labels, calib)

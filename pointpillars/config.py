@@ -15,6 +15,9 @@ PROJ_ROOT = Path(__file__).resolve().parents[1]
 # KITTI root with training/{velodyne,calib,label_2,image_2} and ImageSets/{train,val}.txt.
 # On Kaggle, point it at the read-only input folder with the KITTI_DIR environment variable.
 KITTI_DIR = Path(os.environ.get("KITTI_DIR", PROJ_ROOT / "data" / "raw" / "kitti"))
+# Writable folder for what we build from KITTI (object database, checkpoints).
+# On Kaggle: /kaggle/working.
+WORK_DIR = Path(os.environ.get("WORK_DIR", PROJ_ROOT / "data" / "interim"))
 
 
 @dataclass(frozen=True)
