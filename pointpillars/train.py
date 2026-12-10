@@ -117,8 +117,10 @@ def train_one_epoch(
     model.train()
     device = anchors["anchors"].device
     sums = {"total": 0.0, "loc": 0.0, "cls": 0.0, "dir": 0.0}
-    start = time.time()
+    start = last = time.time()
+    waiting = 0.0  # time spent waiting for the data loader (CPU), the rest is the GPU step
     for step, batch in enumerate(loader, start=1):
+        waiting += time.time() - last
         labels, box_targets = compute_targets(batch, anchors, device)
         losses = pointpillars_loss(
             forward(model, batch, device), labels, box_targets, anchors["anchors"]
@@ -128,13 +130,15 @@ def train_one_epoch(
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
         optimizer.step()
         for key in sums:
-            sums[key] += losses[key].item()
+            sums[key] += losses[key].item()  # .item() waits for the GPU: the step is done
+        last = time.time()
         if step % cfg.log_every == 0 or step == len(loader):
-            seconds_per_step = (time.time() - start) / step
+            seconds_per_step = (last - start) / step
             print(
                 f"epoch {epoch} step {step}/{len(loader)} loss={sums['total'] / step:.3f} "
                 f"(loc {sums['loc'] / step:.3f} cls {sums['cls'] / step:.3f} "
-                f"dir {sums['dir'] / step:.3f}) {seconds_per_step:.2f}s/step",
+                f"dir {sums['dir'] / step:.3f}) {seconds_per_step:.2f}s/step "
+                f"(data wait {waiting / step:.2f}s)",
                 flush=True,
             )
     return {key: value / len(loader) for key, value in sums.items()}
