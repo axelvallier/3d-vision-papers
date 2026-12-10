@@ -8,23 +8,32 @@ the paper): Adam weight decay 1e-4 and gradient norm clipped at 10.
     python -m pointpillars.train --network car                   # full run
     python -m pointpillars.train --resume <run_dir>/last.pt      # continue a stopped run
     python -m pointpillars.train --network car --overfit 8 --epochs 400 --lr-decay 1.0
+    torchrun --standalone --nproc_per_node 2 -m pointpillars.train --network car   # 2 GPUs
 
 Overfit mode trains on the first N train frames without augmentation and evaluates on the
 same frames: a correct pipeline drives the loss down and finds almost every box. Keep the
 learning rate constant there (--lr-decay 1.0): the paper's decay every 15 epochs assumes
 epochs of ~1856 steps, not 4.
+
+On 2 GPUs (torchrun), each GPU takes one scan of the batch of 2. Gradients are averaged across
+GPUs and BatchNorm statistics are computed over both scans (SyncBatchNorm): the same
+computation as a batch of 2 on one GPU, about twice as fast.
 """
 
 import argparse
 import csv
 from dataclasses import asdict, dataclass
+from datetime import timedelta
 import json
+import os
 from pathlib import Path
 import time
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch import distributed as dist
+from torch.nn.parallel import DistributedDataParallel
+from torch.utils.data import DataLoader, DistributedSampler
 
 from pointnet.config import get_device
 from pointpillars.anchors import make_anchors
@@ -65,8 +74,14 @@ class TrainConfig:
     run_name: str = ""
 
 
-def make_loaders(cfg: TrainConfig, pcfg: PillarsConfig) -> tuple[DataLoader, DataLoader]:
-    """Train loader (augmented with the ground-truth database) and val loader."""
+def make_loaders(
+    cfg: TrainConfig, pcfg: PillarsConfig, world_size: int = 1
+) -> tuple[DataLoader, DataLoader]:
+    """Train loader (augmented with the ground-truth database) and val loader.
+
+    With world_size GPUs, each process loads batch_size / world_size scans per step from its
+    own share of the training set, with num_workers / world_size loading processes.
+    """
     if cfg.overfit:
         frames = read_split(KITTI_DIR, "train")[: cfg.overfit]
         train_ds = KittiDataset(pcfg, "train", frame_ids=frames)
@@ -74,9 +89,22 @@ def make_loaders(cfg: TrainConfig, pcfg: PillarsConfig) -> tuple[DataLoader, Dat
     else:
         train_ds = KittiDataset(pcfg, "train", database=load_database())
         val_ds = KittiDataset(pcfg, "val")
-    common = {"batch_size": cfg.batch_size, "num_workers": cfg.num_workers, "collate_fn": collate}
-    train_loader = DataLoader(train_ds, shuffle=True, drop_last=True, **common)
-    val_loader = DataLoader(val_ds, shuffle=False, **common)
+    if cfg.batch_size % world_size:
+        raise ValueError(f"batch size {cfg.batch_size} cannot be split across {world_size} GPUs")
+    common = {"num_workers": max(1, cfg.num_workers // world_size), "collate_fn": collate}
+    if world_size > 1:
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=cfg.batch_size // world_size,
+            sampler=DistributedSampler(train_ds, shuffle=True, drop_last=True),
+            drop_last=True,
+            **common,
+        )
+    else:
+        train_loader = DataLoader(
+            train_ds, batch_size=cfg.batch_size, shuffle=True, drop_last=True, **common
+        )
+    val_loader = DataLoader(val_ds, batch_size=cfg.batch_size, shuffle=False, **common)
     return train_loader, val_loader
 
 
@@ -106,14 +134,19 @@ def forward(model: PointPillars, batch: dict, device: torch.device) -> dict[str,
 
 
 def train_one_epoch(
-    model: PointPillars,
+    model: torch.nn.Module,
     loader: DataLoader,
     optimizer: torch.optim.Optimizer,
     anchors: dict[str, torch.Tensor],
     cfg: TrainConfig,
     epoch: int,
+    verbose: bool = True,
 ) -> dict[str, float]:
-    """One pass over the training scans; return the mean of each loss part."""
+    """One pass over the training scans; return the mean of each loss part.
+
+    model is a PointPillars, or its DistributedDataParallel wrapper on several GPUs (then each
+    process sees its own scans and the printed loss is the one of this process's scans).
+    """
     model.train()
     device = anchors["anchors"].device
     sums = {"total": 0.0, "loc": 0.0, "cls": 0.0, "dir": 0.0}
@@ -132,7 +165,7 @@ def train_one_epoch(
         for key in sums:
             sums[key] += losses[key].item()  # .item() waits for the GPU: the step is done
         last = time.time()
-        if step % cfg.log_every == 0 or step == len(loader):
+        if verbose and (step % cfg.log_every == 0 or step == len(loader)):
             seconds_per_step = (last - start) / step
             print(
                 f"epoch {epoch} step {step}/{len(loader)} loss={sums['total'] / step:.3f} "
@@ -212,73 +245,104 @@ def evaluate_checkpoint(path: Path) -> dict:
     return evaluate(model, val_loader, anchors)
 
 
-def train(cfg: TrainConfig, resume: Path | None = None) -> Path:
-    """Full run (or resumed run), checkpoint every epoch, val AP at the end."""
+def train(cfg: TrainConfig, resume: Path | None = None) -> Path | None:
+    """Full run (or resumed run), checkpoint every epoch, val AP at the end.
+
+    Launched with torchrun on several GPUs, every process trains; only the main one (rank 0)
+    prints, writes files and evaluates.
+    """
     ckpt = None
     if resume is not None:
         ckpt = torch.load(resume, map_location="cpu", weights_only=False)
         cfg = TrainConfig(**ckpt["config"])  # same run, same settings as the checkpoint
-    torch.manual_seed(cfg.seed)
-    device = get_device()
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size > 1:
+        # Long timeout: the other GPU waits while the main one evaluates on val.
+        dist.init_process_group("nccl", timeout=timedelta(hours=2))
+        local_rank = int(os.environ["LOCAL_RANK"])
+        torch.cuda.set_device(local_rank)
+        device = torch.device("cuda", local_rank)
+    else:
+        device = get_device()
+    is_main = world_size == 1 or dist.get_rank() == 0
+    torch.manual_seed(cfg.seed)  # same initial weights in every process
     # Every batch has the same shapes (dense P x N tensor, fixed grid): let cuDNN pick the
     # fastest convolution algorithm once. Same computation, only faster.
     torch.backends.cudnn.benchmark = True
     suffix = f"overfit{cfg.overfit}" if cfg.overfit else time.strftime("%Y%m%d-%H%M")
     cfg.run_name = cfg.run_name or f"pointpillars_{cfg.network}_{suffix}"
     run_dir = WORK_DIR / "runs" / cfg.run_name
-    run_dir.mkdir(parents=True, exist_ok=True)
+    if is_main:
+        run_dir.mkdir(parents=True, exist_ok=True)
 
-    model, anchors = build(cfg, device)
-    train_loader, val_loader = make_loaders(cfg, model.cfg)
+    model, anchors = build(cfg, device)  # model: the bare network, used to save and evaluate
+    train_loader, val_loader = make_loaders(cfg, model.cfg, world_size)
+    if ckpt is not None:
+        model.load_state_dict(ckpt["model_state"])
+    net = model  # what the training steps run
+    if world_size > 1:
+        model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)  # same parameter names
+        net = DistributedDataParallel(model, device_ids=[device.index])
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     scheduler = torch.optim.lr_scheduler.StepLR(
         optimizer, step_size=cfg.lr_decay_epochs, gamma=cfg.lr_decay
     )
-    print(
-        f"run={cfg.run_name} device={device} train={len(train_loader.dataset)} scans "
-        f"({len(train_loader)} steps/epoch) val={len(val_loader.dataset)} scans",
-        flush=True,
-    )
+    if is_main:
+        print(
+            f"run={cfg.run_name} device={device} gpus={world_size} "
+            f"train={len(train_loader.dataset)} scans ({len(train_loader)} steps/epoch) "
+            f"val={len(val_loader.dataset)} scans",
+            flush=True,
+        )
 
     start_epoch = 1
     fields = ["epoch", "lr", "loss", "loc", "cls", "dir", "seconds"]
     if ckpt is not None:
-        model.load_state_dict(ckpt["model_state"])
         optimizer.load_state_dict(ckpt["optimizer"])
         scheduler.load_state_dict(ckpt["scheduler"])
         start_epoch = ckpt["epoch"] + 1
-        print(f"resumed after epoch {ckpt['epoch']}", flush=True)
-    else:
+        if is_main:
+            print(f"resumed after epoch {ckpt['epoch']}", flush=True)
+    elif is_main:
         with open(run_dir / "metrics.csv", "w", newline="") as f:
             csv.writer(f).writerow(fields)
 
     for epoch in range(start_epoch, cfg.epochs + 1):
         start = time.time()
         lr = optimizer.param_groups[0]["lr"]
-        losses = train_one_epoch(model, train_loader, optimizer, anchors, cfg, epoch)
+        if isinstance(train_loader.sampler, DistributedSampler):
+            train_loader.sampler.set_epoch(epoch)  # a new shuffle every epoch
+        losses = train_one_epoch(net, train_loader, optimizer, anchors, cfg, epoch, is_main)
         scheduler.step()
-        row = [
-            epoch,
-            lr,
-            *(losses[k] for k in ("total", "loc", "cls", "dir")),
-            time.time() - start,
-        ]
-        with open(run_dir / "metrics.csv", "a", newline="") as f:
-            csv.writer(f).writerow(row)
-        torch.save(
-            {
-                "model_state": model.state_dict(),
-                "optimizer": optimizer.state_dict(),
-                "scheduler": scheduler.state_dict(),
-                "config": asdict(cfg),
-                "epoch": epoch,
-            },
-            run_dir / "last.pt",
-        )
-        print(f"epoch {epoch}/{cfg.epochs} done in {row[-1]:.0f}s, saved last.pt", flush=True)
-        if cfg.eval_every and epoch % cfg.eval_every == 0 and epoch < cfg.epochs:
-            print(format_ap(evaluate(model, val_loader, anchors)), flush=True)
+        if is_main:
+            row = [
+                epoch,
+                lr,
+                *(losses[k] for k in ("total", "loc", "cls", "dir")),
+                time.time() - start,
+            ]
+            with open(run_dir / "metrics.csv", "a", newline="") as f:
+                csv.writer(f).writerow(row)
+            torch.save(
+                {
+                    "model_state": model.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict(),
+                    "config": asdict(cfg),
+                    "epoch": epoch,
+                },
+                run_dir / "last.pt",
+            )
+            print(f"epoch {epoch}/{cfg.epochs} done in {row[-1]:.0f}s, saved last.pt", flush=True)
+            if cfg.eval_every and epoch % cfg.eval_every == 0 and epoch < cfg.epochs:
+                print(format_ap(evaluate(model, val_loader, anchors)), flush=True)
+        if world_size > 1:
+            dist.barrier()  # the other GPU waits for the checkpoint (and evaluation)
 
+    if world_size > 1:
+        dist.destroy_process_group()
+    if not is_main:
+        return None
     frames = run_inference(model, val_loader, anchors)
     results = kitti_ap(frames, val_loader.dataset.classes)
     print(format_ap(results), flush=True)
