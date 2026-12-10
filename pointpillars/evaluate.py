@@ -264,6 +264,47 @@ def kitti_ap(frames: list[FrameResult], classes: list[str]) -> dict:
     return results
 
 
+def overfit_report(
+    frames: list[FrameResult],
+    name: str,
+    point_range: tuple[float, ...],
+    min_iou: float = 0.7,
+    min_score: float = 0.5,
+) -> str:
+    """Plain counts for a handful of frames, where the KITTI AP means little (it assumes
+    hundreds of objects: below 40, even perfect detections score far under 100).
+
+    Ground truth: boxes of the class centered inside the grid, any difficulty. A box is found
+    if a detection with score >= min_score overlaps it with BEV IoU >= min_iou; detections
+    above min_score that find nothing are false positives. Matching is greedy by score.
+    """
+    x_min, y_min, _, x_max, y_max, _ = point_range
+    total = found = false_positives = 0
+    for f in frames:
+        gt_mask = (
+            (f.gt_names == name)
+            & (f.gt_boxes[:, 0] >= x_min) & (f.gt_boxes[:, 0] < x_max)
+            & (f.gt_boxes[:, 1] >= y_min) & (f.gt_boxes[:, 1] < y_max)
+        )  # fmt: skip
+        gt = f.gt_boxes[gt_mask]
+        dt_mask = (f.dt_names == name) & (f.dt_scores >= min_score)
+        dt, scores = f.dt_boxes[dt_mask], f.dt_scores[dt_mask]
+        bev, _ = bev_and_3d_iou(dt, gt)
+        taken = np.zeros(len(gt), dtype=bool)
+        for d in np.argsort(-scores):
+            candidates = np.where(~taken & (bev[d] >= min_iou))[0]
+            if len(candidates):
+                taken[candidates[np.argmax(bev[d, candidates])]] = True
+            else:
+                false_positives += 1
+        total += len(gt)
+        found += int(taken.sum())
+    return (
+        f"{name}: found {found}/{total} boxes (BEV IoU >= {min_iou}, score >= {min_score}), "
+        f"{false_positives} false positives"
+    )
+
+
 def format_ap(results: dict) -> str:
     """Table like the paper's: one line per class and metric, easy / moderate / hard."""
     lines = [f"{'':12}{'metric':>8}" + "".join(f"{d:>10}" for d in DIFFICULTIES)]

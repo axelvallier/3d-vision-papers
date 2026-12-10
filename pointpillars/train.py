@@ -7,10 +7,12 @@ the paper): Adam weight decay 1e-4 and gradient norm clipped at 10.
     python -m pointpillars.gt_database                           # once, before training
     python -m pointpillars.train --network car                   # full run
     python -m pointpillars.train --resume <run_dir>/last.pt      # continue a stopped run
-    python -m pointpillars.train --network car --overfit 8 --epochs 100   # sanity check
+    python -m pointpillars.train --network car --overfit 8 --epochs 400 --lr-decay 1.0
 
 Overfit mode trains on the first N train frames without augmentation and evaluates on the
-same frames: a correct pipeline drives the loss down and the AP close to 100.
+same frames: a correct pipeline drives the loss down and finds almost every box. Keep the
+learning rate constant there (--lr-decay 1.0): the paper's decay every 15 epochs assumes
+epochs of ~1856 steps, not 4.
 """
 
 import argparse
@@ -28,7 +30,13 @@ from pointnet.config import get_device
 from pointpillars.anchors import make_anchors
 from pointpillars.config import CONFIGS, KITTI_DIR, WORK_DIR, PillarsConfig
 from pointpillars.dataset import KittiDataset, collate
-from pointpillars.evaluate import FrameResult, detections_in_image, format_ap, kitti_ap
+from pointpillars.evaluate import (
+    FrameResult,
+    detections_in_image,
+    format_ap,
+    kitti_ap,
+    overfit_report,
+)
 from pointpillars.gt_database import load_database
 from pointpillars.kitti import load_annotations, read_split
 from pointpillars.loss import pointpillars_loss
@@ -264,8 +272,12 @@ def train(cfg: TrainConfig, resume: Path | None = None) -> Path:
         if cfg.eval_every and epoch % cfg.eval_every == 0 and epoch < cfg.epochs:
             print(format_ap(evaluate(model, val_loader, anchors)), flush=True)
 
-    results = evaluate(model, val_loader, anchors)
+    frames = run_inference(model, val_loader, anchors)
+    results = kitti_ap(frames, val_loader.dataset.classes)
     print(format_ap(results), flush=True)
+    if cfg.overfit:  # few objects: the KITTI AP means little, plain counts are clearer
+        for name in val_loader.dataset.classes:
+            print(overfit_report(frames, name, model.cfg.point_range), flush=True)
     (run_dir / "val_ap.json").write_text(json.dumps(results, indent=2))
     return run_dir
 

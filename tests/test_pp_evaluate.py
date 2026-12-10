@@ -142,3 +142,19 @@ def test_a_van_is_neither_missed_nor_a_false_positive():
     vans = [frame(gt_name="Van") for _ in range(50)]  # each Van gets a Car detection on it
     cars = [frame() for _ in range(50)]
     assert kitti_ap(vans + cars, ["Car"])["Car"]["bev"] == [100.0] * 3
+
+
+def test_overfit_report_counts_found_boxes_and_false_positives():
+    """3 cars, 2 detected exactly, plus one detection on empty ground and one under the score
+    threshold: found 2/3, 1 false positive."""
+    from pointpillars.config import CAR_CONFIG
+    from pointpillars.evaluate import overfit_report
+
+    f = frame(gt_heights=(100.0, 100.0, 100.0), detected=(True, True, False))
+    empty_ground = CAR + [0, 15, 0, 0, 0, 0, 0]
+    f.dt_boxes = np.vstack([f.dt_boxes, empty_ground, CAR + [20, 0, 0, 0, 0, 0, 0]])
+    f.dt_names = np.array(["Car"] * 4)
+    f.dt_scores = np.array([0.9, 0.8, 0.7, 0.2])  # the last one would find car 3 but is too weak
+    f.dt_bbox_height = np.full(4, 100.0)
+    report = overfit_report([f], "Car", CAR_CONFIG.point_range)
+    assert report.startswith("Car: found 2/3 boxes") and report.endswith("1 false positives")
