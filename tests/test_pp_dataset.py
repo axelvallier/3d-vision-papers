@@ -99,3 +99,25 @@ def test_database_then_augmented_batch_then_loss(tmp_path):
     loss = pointpillars_loss(preds, labels, box_targets, anchors["anchors"])
     assert torch.isfinite(loss["total"])
     loss["total"].backward()
+
+
+def test_inference_and_evaluation_run_on_the_fake_folder(tmp_path):
+    """Untrained model on the val split: predictions, KITTI conversion and AP all run.
+
+    (No training here: only inference with random weights, so the AP is meaningless.)
+    """
+    from torch.utils.data import DataLoader
+
+    from pointpillars.evaluate import kitti_ap
+    from pointpillars.train import run_inference
+
+    root = make_fake_kitti(tmp_path)
+    loader = DataLoader(KittiDataset(CFG, "val", root), batch_size=2, collate_fn=collate)
+    model = PointPillars(CFG)
+    anchors = make_anchors(CFG)
+    frames = run_inference(model, loader, anchors)
+    assert len(frames) == 1
+    assert frames[0].gt_names.tolist() == ["Car"]  # DontCare dropped
+    assert len(frames[0].dt_boxes) <= 300
+    ap = kitti_ap(frames, ["Car"])
+    assert set(ap["Car"]) == {"bev", "3d"} and len(ap["Car"]["3d"]) == 3

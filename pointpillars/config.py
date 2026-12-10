@@ -44,6 +44,9 @@ class PillarsConfig:
     max_points: int = 100  # N
     num_features: int = 64  # C, output of the Pillar Feature Net
     anchor_rotations: tuple[float, ...] = (0.0, 1.5707963267948966)  # 0 and 90 degrees
+    # Inference: detections whose center z is outside this range are dropped (x, y: the grid).
+    # Not in the paper; from the authors' code (post_center_limit_range).
+    post_center_z: tuple[float, float] = (-5.0, 5.0)
 
     @property
     def grid_size(self) -> tuple[int, int]:
@@ -84,5 +87,6 @@ PED_CYC_CONFIG = PillarsConfig(
     classes=(PEDESTRIAN, CYCLIST),
     point_range=(0.0, -19.84, -2.5, 47.36, 19.84, 0.5),
     first_stride=1,
+    post_center_z=(-2.5, 0.5),
 )
 CONFIGS = {"car": CAR_CONFIG, "ped_cyc": PED_CYC_CONFIG}

@@ -152,19 +152,28 @@ class Frame:
 DEFAULT_IMAGE_SIZE = (1242, 375)  # most common KITTI image size, used if image_2 is missing
 
 
-def load_frame(root: Path, frame_id: str) -> Frame:
-    """Read scan, calib and labels of training/{frame_id}, keep the points seen by camera 2."""
+def image_size(root: Path, frame_id: str) -> tuple[int, int]:
+    """(width, height) of image 2 of a frame, read from the PNG header only."""
+    path = root / "training" / "image_2" / f"{frame_id}.png"
+    if not path.exists():
+        return DEFAULT_IMAGE_SIZE
+    from PIL import Image
+
+    with Image.open(path) as image:
+        return image.size
+
+
+def load_annotations(root: Path, frame_id: str) -> tuple[Labels, Calib, tuple[int, int]]:
+    """Labels, calib and image size of a frame, without its scan (for evaluation)."""
     base = root / "training"
     calib = read_calib(base / "calib" / f"{frame_id}.txt")
-    points = read_velodyne(base / "velodyne" / f"{frame_id}.bin")
-    image_path = base / "image_2" / f"{frame_id}.png"
-    if image_path.exists():
-        from PIL import Image  # only the header is read: cheap
-
-        with Image.open(image_path) as image:
-            image_size = image.size
-    else:
-        image_size = DEFAULT_IMAGE_SIZE
-    points = points[camera_fov_mask(points, calib, image_size)]
     labels = read_labels(base / "label_2" / f"{frame_id}.txt", calib)
+    return labels, calib, image_size(root, frame_id)
+
+
+def load_frame(root: Path, frame_id: str) -> Frame:
+    """Read scan, calib and labels of training/{frame_id}, keep the points seen by camera 2."""
+    labels, calib, size = load_annotations(root, frame_id)
+    points = read_velodyne(root / "training" / "velodyne" / f"{frame_id}.bin")
+    points = points[camera_fov_mask(points, calib, size)]
     return Frame(frame_id, points, labels, calib)

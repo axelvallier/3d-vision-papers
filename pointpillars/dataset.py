@@ -22,11 +22,13 @@ class KittiDataset(Dataset):
         split: str,
         root: Path = KITTI_DIR,
         database: dict[str, list[dict]] | None = None,
+        frame_ids: list[str] | None = None,
     ):
-        """database=None: no augmentation (validation)."""
+        """database=None: no augmentation (validation). frame_ids: use these frames instead
+        of the whole split (e.g. a handful of frames to check that the model can overfit)."""
         self.cfg = cfg
         self.root = root
-        self.frame_ids = read_split(root, split)
+        self.frame_ids = frame_ids if frame_ids is not None else read_split(root, split)
         self.database = database
         self.classes = [spec.name for spec in cfg.classes]
 
