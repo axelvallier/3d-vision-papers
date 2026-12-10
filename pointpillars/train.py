@@ -72,6 +72,10 @@ class TrainConfig:
     log_every: int = 50  # print the running loss every N steps
     seed: int = 0
     run_name: str = ""
+    # > 0: stop cleanly (checkpoint saved, no evaluation) when the next epoch would end after
+    # this many hours in this session, so that a Kaggle session (12 h max) ends on its own and
+    # keeps its output; the run then continues with --resume.
+    max_hours: float = 0.0
 
 
 def make_loaders(
@@ -245,12 +249,29 @@ def evaluate_checkpoint(path: Path) -> dict:
     return evaluate(model, val_loader, anchors)
 
 
+def out_of_time(
+    cfg: TrainConfig, session_start: float, epoch_seconds: float, device: torch.device
+) -> bool:
+    """Would one more epoch end after the session's time budget (cfg.max_hours)?
+
+    On several GPUs the main process decides for all, so that they all stop after the same epoch.
+    """
+    elapsed = time.time() - session_start
+    stop = cfg.max_hours > 0 and elapsed + epoch_seconds > cfg.max_hours * 3600
+    if dist.is_initialized():
+        flag = torch.tensor(int(stop), device=device)
+        dist.broadcast(flag, src=0)
+        stop = bool(flag.item())
+    return stop
+
+
 def train(cfg: TrainConfig, resume: Path | None = None) -> Path | None:
     """Full run (or resumed run), checkpoint every epoch, val AP at the end.
 
     Launched with torchrun on several GPUs, every process trains; only the main one (rank 0)
     prints, writes files and evaluates.
     """
+    session_start = time.time()
     ckpt = None
     if resume is not None:
         ckpt = torch.load(resume, map_location="cpu", weights_only=False)
@@ -307,6 +328,7 @@ def train(cfg: TrainConfig, resume: Path | None = None) -> Path | None:
         with open(run_dir / "metrics.csv", "w", newline="") as f:
             csv.writer(f).writerow(fields)
 
+    finished = True
     for epoch in range(start_epoch, cfg.epochs + 1):
         start = time.time()
         lr = optimizer.param_groups[0]["lr"]
@@ -338,11 +360,22 @@ def train(cfg: TrainConfig, resume: Path | None = None) -> Path | None:
                 print(format_ap(evaluate(model, val_loader, anchors)), flush=True)
         if world_size > 1:
             dist.barrier()  # the other GPU waits for the checkpoint (and evaluation)
+        if epoch < cfg.epochs and out_of_time(cfg, session_start, time.time() - start, device):
+            finished = False
+            if is_main:
+                print(
+                    f"time budget of {cfg.max_hours} h reached: stopping after epoch {epoch}, "
+                    f"continue with --resume {run_dir / 'last.pt'}",
+                    flush=True,
+                )
+            break
 
     if world_size > 1:
         dist.destroy_process_group()
     if not is_main:
         return None
+    if not finished:
+        return run_dir  # no evaluation yet: the run continues in the next session
     frames = run_inference(model, val_loader, anchors)
     results = kitti_ap(frames, val_loader.dataset.classes)
     print(format_ap(results), flush=True)
